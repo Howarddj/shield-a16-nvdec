@@ -12,6 +12,7 @@
 #include <drm/drm.h>
 #include <drm/tegra_drm.h>
 
+#include "dump.h"
 #define N 4096
 static int drm_fd = -1;
 static struct { int live; unsigned long long off, size; } gem[N];
@@ -72,6 +73,17 @@ static int submit(struct drm_tegra_channel_submit *s) {
             CHECK(w[j] != 0xdeadbeef || seen[j], "address word %u has no reloc", j);
     }
     free(seen);
+    {
+        struct rel r[256]; unsigned k;
+        CHECK(s->num_bufs <= 256, "too many relocs");
+        for (k = 0; k < s->num_bufs; k++) {
+            unsigned h = maps[bufs[k].mapping].handle;
+            static unsigned char *view[N];
+            if (!view[h]) view[h] = mmap(NULL, gem[h].size, PROT_READ, MAP_SHARED, drm_fd, gem[h].off);
+            r[k] = (struct rel){ bufs[k].reloc.gather_offset_words, bufs[k].reloc.target_offset, bufs[k].reloc.shift, h, view[h], gem[h].size };
+        }
+        dump(ctx_class[s->context], w, total, r, s->num_bufs);
+    }
     CHECK(incrs == s->syncpt.increments && incrs, "syncpoint increments %u != %u", incrs, s->syncpt.increments);
     CHECK(s->syncpt.id < nsp, "bad syncpoint");
     s->syncpt.value = spval[s->syncpt.id] += incrs;

@@ -20,3 +20,13 @@ HEVC 8-bit 1080p, HEVC 10-bit 4K, H.264 720p and frame download passed. ARM64 cr
 - Buffers may need contiguous (CMA) memory if NVDEC has no IOMMU; not checked.
 - Frame download copies through write-combined buffers, so it will be slow.
 - No Android build or Codec2 component yet.
+
+## Cross-check against the original (2026-12-29)
+`test/mockhost.c` records what unpatched averne code sends over nvmap/nvhost, `test/mock.c` what the
+port sends over TegraDRM; both write a canonical dump when `DUMP=file` is set (`test/dump.h`).
+Methods, buffer offsets and hashed input structures matched for HEVC (720p scaling lists/slices,
+1080p, 1080p and 4K 10-bit), H.264 (720p progressive and interlaced) and 8-bit/10-bit download
+(run with `-threads 1`; compare as sorted submissions, as thread order and `-frames:v` overrun vary).
+This shows the port behaves like the original, not that either works on the upstream kernel.
+
+    gcc -shared -fPIC -O1 -I<ffmpeg>/libavutil test/mockhost.c -o mockhost.so -ldl
