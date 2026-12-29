@@ -1,0 +1,1373 @@
+From 5fa45fe1bebe31cd6d5495f395c6565e5329d1e9 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 19:29:39 +0000
+Subject: [PATCH] nvtegra: use the upstream TegraDRM uAPI instead of
+ nvhost/nvmap
+
+Tegra210 only. Drops the Switch paths in nvtegra.[ch]. Clock control has no
+equivalent and is a no-op; user memory is bounced through GEM buffers.
+---
+ libavutil/hwcontext_nvtegra.c |   1 +
+ libavutil/nvtegra.c           | 954 +++++++++++-----------------------
+ libavutil/nvtegra.h           |  78 +--
+ 3 files changed, 333 insertions(+), 700 deletions(-)
+
+diff --git a/libavutil/hwcontext_nvtegra.c b/libavutil/hwcontext_nvtegra.c
+index 6b72348..9064a10 100644
+--- a/libavutil/hwcontext_nvtegra.c
++++ b/libavutil/hwcontext_nvtegra.c
+@@ -927,6 +927,7 @@ static int nvtegra_vic_transfer_data(AVHWFramesContext *ctx, const AVFrame *dst,
+         map_bases[i] = (uint8_t *)((uintptr_t)swframe->buf[i]->data & ~0xfff);
+         err = av_nvtegra_map_from_va(&maps[i], &hwctx->vic_channel, map_bases[i],
+                                      swframe->buf[i]->size + ((uintptr_t)swframe->buf[i]->data & 0xfff),
++                                     (uintptr_t)swframe->buf[i]->data & 0xfff,
+                                      0x100, NVMAP_HANDLE_CACHEABLE);
+         if (err < 0)
+             goto fail;
+diff --git a/libavutil/nvtegra.c b/libavutil/nvtegra.c
+index ad0bbbd..3e5f1b8 100644
+--- a/libavutil/nvtegra.c
++++ b/libavutil/nvtegra.c
+@@ -1,6 +1,9 @@
+ /*
+  * Copyright (c) 2024 averne <averne381@gmail.com>
+  *
++ * Modified 2026-12-29: kernel access ported from nvhost/nvmap to the
++ * upstream TegraDRM uAPI (Tegra210/X1 only, Linux/Android).
++ *
+  * This file is part of FFmpeg.
+  *
+  * FFmpeg is free software; you can redistribute it and/or modify
+@@ -18,17 +21,18 @@
+  * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+  */
+ 
+-#ifndef __SWITCH__
+-#   include <sys/ioctl.h>
+-#   include <sys/mman.h>
+-#   include <fcntl.h>
+-#   include <unistd.h>
+-#else
+-#   include <stdlib.h>
+-#   include <switch.h>
+-#endif
+-
++#define _GNU_SOURCE
++#include <errno.h>
++#include <fcntl.h>
++#include <stdio.h>
+ #include <string.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <time.h>
++#include <unistd.h>
++
++#include <drm/drm.h>
++#include <drm/tegra_drm.h>
+ 
+ #include "buffer.h"
+ #include "log.h"
+@@ -42,578 +46,415 @@
+ 
+ #include "nvtegra.h"
+ 
+-/*
+- * Tag used by the kernel to identify allocations.
+- * Official software has been seen using 0x900, 0xf00, 0x1100, 0x1400, 0x4000.
+- */
+-#define MEM_TAG (0xfeed)
+-
+ struct DriverState {
+-    int nvmap_fd, nvhost_fd;
++    int drm_fd;
+ };
+ 
+ static AVMutex g_driver_init_mtx = AV_MUTEX_INITIALIZER;
+-static struct DriverState *g_driver_state = NULL;
++static AVMutex g_map_mtx = AV_MUTEX_INITIALIZER;
+ static AVBufferRef *g_driver_state_ref = NULL;
++static int g_drm_fd = -1;
+ 
+-static void free_driver_fds(void *opaque, uint8_t *data) {
+-    if (!g_driver_state)
+-        return;
+-
+-#ifndef __SWITCH__
+-    if (g_driver_state->nvmap_fd > 0)
+-        close(g_driver_state->nvmap_fd);
+-
+-    if (g_driver_state->nvhost_fd > 0)
+-        close(g_driver_state->nvhost_fd);
+-#else
+-    nvFenceExit();
+-    nvMapExit();
+-    nvExit();
+-    mmuExit();
+-#endif
+-
+-    g_driver_init_mtx  = (AVMutex)AV_MUTEX_INITIALIZER;
+-    g_driver_state_ref = NULL;
+-    av_freep(&g_driver_state);
+-}
+-
+-static int init_driver_fds(void) {
+-    AVBufferRef *ref;
+-    struct DriverState *state;
++static int drm_ioctl(unsigned long request, void *arg) {
+     int err;
+ 
+-    state = av_mallocz(sizeof(*state));
+-    if (!state)
+-        return AVERROR(ENOMEM);
++    do {
++        err = ioctl(g_drm_fd, request, arg);
++    } while (err < 0 && (errno == EINTR || errno == EAGAIN));
+ 
+-    ref = av_buffer_create((uint8_t *)state, sizeof(*state), free_driver_fds, NULL, 0);
+-    if (!state)
+-        return AVERROR(ENOMEM);
++    return err < 0 ? AVERROR(errno) : 0;
++}
+ 
+-    g_driver_state     = state;
+-    g_driver_state_ref = ref;
++/* Nouveau also exposes a render node on Tegra, so pick the node by driver name */
++static int open_tegra_node(void) {
++    char path[32], name[16];
++    int i, fd;
+ 
+-#ifndef __SWITCH__
+-    err = open("/dev/nvmap", O_RDWR | O_SYNC);
+-    if (err < 0)
+-        return AVERROR(errno);
+-    state->nvmap_fd = err;
++    for (i = 128; i < 192; ++i) {
++        struct drm_version version = { 0 };
+ 
+-    err = open("/dev/nvhost-ctrl", O_RDWR | O_SYNC);
+-    if (err < 0)
+-        return AVERROR(errno);
+-    state->nvhost_fd = err;
+-#else
+-    err = nvInitialize();
+-    if (R_FAILED(err))
+-        return AVERROR(err);
+-
+-    err = nvMapInit();
+-    if (R_FAILED(err))
+-        return AVERROR(err);
+-    state->nvmap_fd = nvMapGetFd();
+-
+-    err = nvFenceInit();
+-    if (R_FAILED(err))
+-        return AVERROR(err);
+-    /* libnx doesn't export the nvhost-ctrl file descriptor */
+-
+-    err = mmuInitialize();
+-    if (R_FAILED(err))
+-        return AVERROR(err);
+-#endif
+-
+-    return 0;
+-}
++        snprintf(path, sizeof(path), "/dev/dri/renderD%d", i);
++        fd = open(path, O_RDWR | O_CLOEXEC);
++        if (fd < 0)
++            continue;
+ 
+-static inline int get_nvmap_fd(void) {
+-    if (!g_driver_state)
+-        return AVERROR_UNKNOWN;
++        memset(name, 0, sizeof(name));
++        version.name     = name;
++        version.name_len = sizeof(name) - 1;
++        if (!ioctl(fd, DRM_IOCTL_VERSION, &version) && !strcmp(name, "tegra"))
++            return fd;
+ 
+-    if (!g_driver_state->nvmap_fd)
+-        return AVERROR_UNKNOWN;
++        close(fd);
++    }
+ 
+-    return g_driver_state->nvmap_fd;
++    return AVERROR(ENODEV);
+ }
+ 
+-static inline int get_nvhost_fd(void) {
+-    if (!g_driver_state)
+-        return AVERROR_UNKNOWN;
+-
+-    if (!g_driver_state->nvhost_fd)
+-        return AVERROR_UNKNOWN;
++static void free_driver_state(void *opaque, uint8_t *data) {
++    if (g_drm_fd >= 0)
++        close(g_drm_fd);
+ 
+-    return g_driver_state->nvhost_fd;
++    g_drm_fd           = -1;
++    g_driver_state_ref = NULL;
++    av_free(data);
+ }
+ 
+ AVBufferRef *av_nvtegra_driver_init(void) {
++    struct DriverState *state;
+     AVBufferRef *out = NULL;
+-    int err;
+-
+-    /*
+-     * We have to do this overly complex dance of putting driver fds in a refcounted struct,
+-     * otherwise initializing multiple hwcontexts would leak fds
+-     */
++    int fd;
+ 
+-    err = ff_mutex_lock(&g_driver_init_mtx);
+-    if (err != 0)
+-        goto exit;
++    if (ff_mutex_lock(&g_driver_init_mtx))
++        return NULL;
+ 
+     if (g_driver_state_ref) {
+         out = av_buffer_ref(g_driver_state_ref);
+         goto exit;
+     }
+ 
+-    err = init_driver_fds();
+-    if (err < 0) {
+-        /* In case memory allocations failed, call the destructor ourselves */
+-        av_buffer_unref(&g_driver_state_ref);
+-        free_driver_fds(NULL, NULL);
++    state = av_mallocz(sizeof(*state));
++    if (!state)
++        goto exit;
++
++    fd = open_tegra_node();
++    if (fd < 0) {
++        av_log(NULL, AV_LOG_ERROR, "No TegraDRM render node found\n");
++        av_free(state);
+         goto exit;
+     }
+ 
+-    out = g_driver_state_ref;
++    out = av_buffer_create((uint8_t *)state, sizeof(*state), free_driver_state, NULL, 0);
++    if (!out) {
++        close(fd);
++        av_free(state);
++        goto exit;
++    }
++
++    state->drm_fd      = g_drm_fd = fd;
++    g_driver_state_ref = out;
+ 
+ exit:
+     ff_mutex_unlock(&g_driver_init_mtx);
+     return out;
+ }
+ 
++/* The device paths passed by the callers only serve to name the engine */
+ int av_nvtegra_channel_open(AVNVTegraChannel *channel, const char *dev) {
++    struct drm_tegra_channel_open open_args = { 0 };
++    struct drm_tegra_syncpoint_allocate syncpt_args = { 0 };
+     int err;
+-#ifndef __SWITCH__
+-    struct nvhost_get_param_arg args;
+ 
+-    err = open(dev, O_RDWR);
+-    if (err < 0)
+-        return AVERROR(errno);
+-
+-    channel->fd = err;
++    if (strstr(dev, "nvdec"))
++        open_args.host1x_class = HOST1X_CLASS_NVDEC;
++    else if (strstr(dev, "nvjpg"))
++        open_args.host1x_class = HOST1X_CLASS_NVJPG;
++    else if (strstr(dev, "vic"))
++        open_args.host1x_class = HOST1X_CLASS_VIC;
++    else
++        return AVERROR(EINVAL);
+ 
+-    args = (struct nvhost_get_param_arg){0};
+-
+-    err = ioctl(channel->fd, NVHOST_IOCTL_CHANNEL_GET_SYNCPOINT, &args);
++    err = drm_ioctl(DRM_IOCTL_TEGRA_CHANNEL_OPEN, &open_args);
+     if (err < 0)
+-        goto fail;
+-
+-    channel->syncpt = args.value;
++        return err;
+ 
+-    return 0;
++    err = drm_ioctl(DRM_IOCTL_TEGRA_SYNCPOINT_ALLOCATE, &syncpt_args);
++    if (err < 0) {
++        struct drm_tegra_channel_close close_args = { .context = open_args.context };
++        drm_ioctl(DRM_IOCTL_TEGRA_CHANNEL_CLOSE, &close_args);
++        return err;
++    }
+ 
+-fail:
+-    close(channel->fd);
+-    return AVERROR(errno);
+-#else
+-    err = nvChannelCreate(&channel->channel, dev);
+-    if (R_FAILED(err))
+-        return AVERROR(err);
+-
+-    err = nvioctlChannel_GetSyncpt(channel->channel.fd, 0, &channel->syncpt);
+-    if (R_FAILED(err))
+-        goto fail;
++    channel->context = open_args.context;
++    channel->syncpt  = syncpt_args.id;
+ 
+     return 0;
+-
+-fail:
+-    nvChannelClose(&channel->channel);
+-    return AVERROR(err);
+-#endif
+ }
+ 
+ int av_nvtegra_channel_close(AVNVTegraChannel *channel) {
+-#ifndef __SWITCH__
+-    if (!channel->fd)
++    struct drm_tegra_syncpoint_free syncpt_args = { .id = channel->syncpt };
++    struct drm_tegra_channel_close close_args = { .context = channel->context };
++
++    if (!channel->context)
+         return 0;
+ 
+-    return close(channel->fd);
+-#else
+-    nvChannelClose(&channel->channel);
+-    return 0;
+-#endif
++    drm_ioctl(DRM_IOCTL_TEGRA_SYNCPOINT_FREE, &syncpt_args);
++    channel->context = 0;
++
++    return drm_ioctl(DRM_IOCTL_TEGRA_CHANNEL_CLOSE, &close_args);
+ }
+ 
++/*
++ * TegraDRM has no interface to set engine clocks. Remember the request so the
++ * callers' frequency scaling stays harmless.
++ */
+ int av_nvtegra_channel_get_clock_rate(AVNVTegraChannel *channel, uint32_t moduleid, uint32_t *clock_rate) {
+-    int err;
+-#ifndef __SWITCH__
+-    struct nvhost_clk_rate_args args;
+-
+-    args = (struct nvhost_clk_rate_args){
+-        .moduleid = moduleid,
+-    };
+-
+-    err = ioctl(channel->fd, NVHOST_IOCTL_CHANNEL_GET_CLK_RATE, &args);
+-    if (err < 0)
+-        return AVERROR(errno);
+-
+     if (clock_rate)
+-        *clock_rate = args.rate;
+-
++        *clock_rate = channel->clock;
+     return 0;
+-#else
+-    uint32_t tmp;
+-
+-    err = AVERROR(nvioctlChannel_GetModuleClockRate(channel->channel.fd, moduleid, &tmp));
+-    if (err < 0)
+-        return err;
+-
+-    if (clock_rate)
+-        *clock_rate = tmp * 1000;
++}
+ 
++int av_nvtegra_channel_set_clock_rate(AVNVTegraChannel *channel, uint32_t moduleid, uint32_t clock_rate) {
++    channel->clock = clock_rate;
+     return 0;
+-#endif
+ }
+ 
+-int av_nvtegra_channel_set_clock_rate(AVNVTegraChannel *channel, uint32_t moduleid, uint32_t clock_rate) {
+-#ifndef __SWITCH__
+-    struct nvhost_clk_rate_args args;
++/* The kernel applies its own job timeout */
++int av_nvtegra_channel_set_submit_timeout(AVNVTegraChannel *channel, uint32_t timeout_ms) {
++    return 0;
++}
+ 
+-    args = (struct nvhost_clk_rate_args){
+-        .rate     = clock_rate,
+-        .moduleid = moduleid,
++static int map_to_channel(AVNVTegraMap *map, uint32_t context, uint32_t *mapping) {
++    struct drm_tegra_channel_map args = {
++        .context = context,
++        .handle  = map->handle,
++        .flags   = DRM_TEGRA_CHANNEL_MAP_READ_WRITE,
+     };
++    int i, err = 0;
+ 
+-    return (ioctl(channel->fd, NVHOST_IOCTL_CHANNEL_SET_CLK_RATE, &args) < 0) ? AVERROR(errno) : 0;
+-#else
+-    return AVERROR(nvioctlChannel_SetModuleClockRate(channel->channel.fd, moduleid, clock_rate / 1000));
+-#endif
+-}
++    ff_mutex_lock(&g_map_mtx);
+ 
+-int av_nvtegra_channel_submit(AVNVTegraChannel *channel, AVNVTegraCmdbuf *cmdbuf, uint32_t *fence) {
+-    int err;
+-#ifndef __SWITCH__
+-    struct nvhost_submit_args args;
+-
+-    args = (struct nvhost_submit_args){
+-        .submit_version          = NVHOST_SUBMIT_VERSION_V2,
+-        .num_syncpt_incrs        = cmdbuf->num_syncpt_incrs,
+-        .num_cmdbufs             = cmdbuf->num_cmdbufs,
+-        .num_relocs              = cmdbuf->num_relocs,
+-        .num_waitchks            = cmdbuf->num_waitchks,
+-        .timeout                 = 0,
+-        .flags                   = 0,
+-        .fence                   = 0,
+-        .syncpt_incrs            = (uintptr_t)cmdbuf->syncpt_incrs,
+-        .cmdbuf_exts             = (uintptr_t)cmdbuf->cmdbuf_exts,
+-        .checksum_methods        = 0,
+-        .checksum_falcon_methods = 0,
+-        .pad                     = { 0 },
+-        .reloc_types             = (uintptr_t)cmdbuf->reloc_types,
+-        .cmdbufs                 = (uintptr_t)cmdbuf->cmdbufs,
+-        .relocs                  = (uintptr_t)cmdbuf->relocs,
+-        .reloc_shifts            = (uintptr_t)cmdbuf->reloc_shifts,
+-        .waitchks                = (uintptr_t)cmdbuf->waitchks,
+-        .waitbases               = 0,
+-        .class_ids               = (uintptr_t)cmdbuf->class_ids,
+-        .fences                  = (uintptr_t)cmdbuf->fences,
+-    };
++    for (i = 0; i < AV_NVTEGRA_MAX_CONTEXTS; ++i) {
++        if (map->maps[i].context == context) {
++            *mapping = map->maps[i].mapping;
++            goto exit;
++        }
++        if (!map->maps[i].context)
++            break;
++    }
+ 
+-    err = ioctl(channel->fd, NVHOST_IOCTL_CHANNEL_SUBMIT, &args);
++    if (i == AV_NVTEGRA_MAX_CONTEXTS) {
++        err = AVERROR(ENOSPC);
++        goto exit;
++    }
++
++    err = drm_ioctl(DRM_IOCTL_TEGRA_CHANNEL_MAP, &args);
+     if (err < 0)
+-        return AVERROR(errno);
++        goto exit;
+ 
+-    if (fence)
+-        *fence = args.fence;
++    map->maps[i].context = context;
++    map->maps[i].mapping = *mapping = args.mapping;
+ 
+-    return 0;
+-#else
+-    nvioctl_fence tmp;
++exit:
++    ff_mutex_unlock(&g_map_mtx);
++    return err;
++}
+ 
+-    err = nvioctlChannel_Submit(channel->channel.fd, (nvioctl_cmdbuf *)cmdbuf->cmdbufs, cmdbuf->num_cmdbufs,
+-                                NULL, NULL, 0, (nvioctl_syncpt_incr *)cmdbuf->syncpt_incrs, cmdbuf->num_syncpt_incrs,
+-                                &tmp, 1);
+-    if (R_FAILED(err))
+-        return AVERROR(err);
++int av_nvtegra_channel_submit(AVNVTegraChannel *channel, AVNVTegraCmdbuf *cmdbuf, uint32_t *fence) {
++    struct drm_tegra_channel_submit args = { 0 };
++    struct drm_tegra_submit_buf *bufs = NULL;
++    struct drm_tegra_submit_cmd *cmds = NULL;
++    uint32_t *words = NULL, pos = 0;
++    uint8_t *mem = av_nvtegra_map_get_addr(cmdbuf->map);
++    int i, err = AVERROR(ENOMEM);
++
++    bufs  = av_calloc(cmdbuf->num_relocs, sizeof(*bufs));
++    cmds  = av_calloc(cmdbuf->num_cmdbufs, sizeof(*cmds));
++    words = av_malloc_array(cmdbuf->total_words, sizeof(*words));
++    if ((!bufs && cmdbuf->num_relocs) || !cmds || !words)
++        goto exit;
+ 
+-    if (fence)
+-        *fence = tmp.value;
++    for (i = 0; i < cmdbuf->num_cmdbufs; ++i) {
++        AVNVTegraGather *gather = &cmdbuf->cmdbufs[i];
+ 
+-    return 0;
+-#endif
+-}
++        cmds[i].type              = DRM_TEGRA_SUBMIT_CMD_GATHER_UPTR;
++        cmds[i].gather_uptr.words = gather->words;
++        memcpy(words + pos, mem + gather->offset, gather->words * sizeof(*words));
++        pos += gather->words;
++    }
+ 
+-int av_nvtegra_channel_set_submit_timeout(AVNVTegraChannel *channel, uint32_t timeout_ms) {
+-#ifndef __SWITCH__
+-    struct nvhost_set_timeout_args args;
++    for (i = 0; i < cmdbuf->num_relocs; ++i) {
++        AVNVTegraReloc *reloc = &cmdbuf->relocs[i];
+ 
+-    args = (struct nvhost_set_timeout_args){
+-        .timeout = timeout_ms,
+-    };
++        err = map_to_channel(reloc->target, channel->context, &bufs[i].mapping);
++        if (err < 0)
++            goto exit;
+ 
+-    return (ioctl(channel->fd, NVHOST_IOCTL_CHANNEL_SET_TIMEOUT, &args) < 0) ? AVERROR(errno) : 0;
+-#else
+-    return AVERROR(nvioctlChannel_SetSubmitTimeout(channel->channel.fd, timeout_ms));
+-#endif
+-}
++        bufs[i].reloc.target_offset       = reloc->target_offset;
++        bufs[i].reloc.gather_offset_words = reloc->gather_word;
++        bufs[i].reloc.shift               = reloc->shift;
++    }
+ 
+-int av_nvtegra_syncpt_wait(AVNVTegraChannel *channel, uint32_t threshold, int32_t timeout) {
+-#ifndef __SWITCH__
+-    struct nvhost_ctrl_syncpt_waitex_args args = {
+-        .id      = channel->syncpt,
+-        .thresh  = threshold,
+-        .timeout = timeout,
+-    };
++    args.context           = channel->context;
++    args.num_bufs          = cmdbuf->num_relocs;
++    args.num_cmds          = cmdbuf->num_cmdbufs;
++    args.gather_data_words = pos;
++    args.bufs_ptr          = (uintptr_t)bufs;
++    args.cmds_ptr          = (uintptr_t)cmds;
++    args.gather_data_ptr   = (uintptr_t)words;
++    args.syncpt.id         = channel->syncpt;
++    args.syncpt.increments = cmdbuf->num_syncpt_incrs;
+ 
+-    return (ioctl(get_nvhost_fd(), NVHOST_IOCTL_CTRL_SYNCPT_WAITEX, &args) < 0) ? AVERROR(errno) : 0;
+-#else
+-    NvFence fence;
++    /* Order the write-combined CPU writes before the engine starts */
++    __sync_synchronize();
+ 
+-    fence = (NvFence){
+-        .id    = channel->syncpt,
+-        .value = threshold,
+-    };
++    err = drm_ioctl(DRM_IOCTL_TEGRA_CHANNEL_SUBMIT, &args);
++    if (err >= 0 && fence)
++        *fence = args.syncpt.value;
+ 
+-    return AVERROR(nvFenceWait(&fence, timeout));
+-#endif
++exit:
++    av_free(bufs);
++    av_free(cmds);
++    av_free(words);
++    return err;
+ }
+ 
+-#ifdef __SWITCH__
+-static inline bool convert_cache_flags(uint32_t flags) {
+-    /* Return whether the map should be CPU-cacheable */
+-    switch (flags & NVMAP_HANDLE_CACHE_FLAG) {
+-        case NVMAP_HANDLE_INNER_CACHEABLE:
+-        case NVMAP_HANDLE_CACHEABLE:
+-            return true;
+-        default:
+-            return false;
++int av_nvtegra_syncpt_wait(AVNVTegraChannel *channel, uint32_t threshold, int32_t timeout) {
++    struct drm_tegra_syncpoint_wait args = {
++        .id         = channel->syncpt,
++        .threshold  = threshold,
++        .timeout_ns = INT64_MAX,
++    };
++    struct timespec now;
++
++    if (timeout >= 0) {
++        if (clock_gettime(CLOCK_MONOTONIC, &now))
++            return AVERROR(errno);
++        args.timeout_ns = now.tv_sec * INT64_C(1000000000) + now.tv_nsec + timeout * INT64_C(1000000);
+     }
++
++    return drm_ioctl(DRM_IOCTL_TEGRA_SYNCPOINT_WAIT, &args);
+ }
+-#endif
+ 
++/* Heap and cache flags do not apply: GEM buffers are write-combined */
+ int av_nvtegra_map_allocate(AVNVTegraMap *map, AVNVTegraChannel *channel, uint32_t size,
+                             uint32_t align, int heap_mask, int flags)
+ {
+-#ifndef __SWITCH__
+-    struct nvmap_create_handle create_args;
+-    struct nvmap_alloc_handle alloc_args;
++    struct drm_tegra_gem_create args = { .size = size };
+     int err;
+ 
+-    create_args = (struct nvmap_create_handle){
+-        .size   = size,
+-    };
+-
+-    err = ioctl(get_nvmap_fd(), NVMAP_IOC_CREATE, &create_args);
++    err = drm_ioctl(DRM_IOCTL_TEGRA_GEM_CREATE, &args);
+     if (err < 0)
+-        return AVERROR(errno);
+-
+-    map->size   = size;
+-    map->handle = create_args.handle;
+-
+-    alloc_args = (struct nvmap_alloc_handle){
+-        .handle    = create_args.handle,
+-        .heap_mask = heap_mask,
+-        .flags     = flags | (MEM_TAG << 16),
+-        .align     = align,
+-    };
++        return err;
+ 
+-    err = ioctl(get_nvmap_fd(), NVMAP_IOC_ALLOC, &alloc_args);
+-    if (err < 0)
+-        goto fail;
++    memset(map->maps, 0, sizeof(map->maps));
++    map->bounce_va = NULL;
++    map->cpu_addr  = NULL;
++    map->handle    = args.handle;
++    map->size      = size;
+ 
+     return 0;
+-
+-fail:
+-    av_nvtegra_map_free(map);
+-    return AVERROR(errno);
+-#else
+-    void *mem;
+-
+-    map->owner = channel->channel.fd;
+-
+-    size = FFALIGN(size, 0x1000);
+-
+-    mem = aligned_alloc(FFALIGN(align, 0x1000), size);
+-    if (!mem)
+-        return AVERROR(ENOMEM);
+-
+-    return AVERROR(nvMapCreate(&map->map, mem, size, 0x10000, NvKind_Pitch,
+-                               convert_cache_flags(flags)));
+-#endif
+ }
+ 
+ int av_nvtegra_map_free(AVNVTegraMap *map) {
+-#ifndef __SWITCH__
+-    int err;
++    struct drm_gem_close args = { .handle = map->handle };
++    int i, err;
+ 
+     if (!map->handle)
+         return 0;
+ 
+-    err = ioctl(get_nvmap_fd(), NVMAP_IOC_FREE, map->handle);
+-    if (err < 0)
+-        return AVERROR(errno);
++    for (i = 0; i < AV_NVTEGRA_MAX_CONTEXTS; ++i) {
++        struct drm_tegra_channel_unmap unmap = {
++            .context = map->maps[i].context,
++            .mapping = map->maps[i].mapping,
++        };
+ 
+-    map->handle = 0;
++        /* Fails harmlessly if the channel is already closed */
++        if (unmap.context)
++            drm_ioctl(DRM_IOCTL_TEGRA_CHANNEL_UNMAP, &unmap);
++        map->maps[i].context = 0;
++    }
+ 
+-    return 0;
+-#else
+-    void *addr = map->map.cpu_addr;
++    err = drm_ioctl(DRM_IOCTL_GEM_CLOSE, &args);
++    if (err < 0)
++        return err;
+ 
+-    if (!map->map.cpu_addr)
+-        return 0;
++    map->handle = 0;
+ 
+-    nvMapClose(&map->map);
+-    free(addr);
+     return 0;
+-#endif
+ }
+ 
++/*
++ * TegraDRM cannot import user memory, so use a GEM buffer with a copy of the
++ * data. Only the caller's own bytes are copied, in and back out.
++ */
+ int av_nvtegra_map_from_va(AVNVTegraMap *map, AVNVTegraChannel *owner, void *mem,
+-                           uint32_t size, uint32_t align, uint32_t flags)
++                           uint32_t size, uint32_t data_offset, uint32_t align, uint32_t flags)
+ {
+-#ifndef __SWITCH__
+-    struct nvmap_create_handle_from_va args;
+     int err;
+ 
+-    args = (struct nvmap_create_handle_from_va){
+-        .va    = (uintptr_t)mem,
+-        .size  = size,
+-        .flags = flags | (MEM_TAG << 16),
+-    };
++    if (data_offset > size)
++        return AVERROR(EINVAL);
+ 
+-    err = ioctl(get_nvmap_fd(), NVMAP_IOC_FROM_VA, &args);
++    err = av_nvtegra_map_allocate(map, owner, FFALIGN(size, 0x1000), align, 0, flags);
+     if (err < 0)
+-        return AVERROR(errno);
+-
+-    map->cpu_addr = mem;
+-    map->size     = size;
+-    map->handle   = args.handle;
++        return err;
+ 
+-    return 0;
+-#else
++    err = av_nvtegra_map_map(map);
++    if (err < 0) {
++        av_nvtegra_map_free(map);
++        return err;
++    }
+ 
+-    map->owner = owner->channel.fd;
++    map->bounce_va     = mem;
++    map->bounce_offset = data_offset;
++    map->bounce_size   = size - data_offset;
++    memcpy((uint8_t *)map->cpu_addr + data_offset, (uint8_t *)mem + data_offset, map->bounce_size);
+ 
+-    return AVERROR(nvMapCreate(&map->map, mem, FFALIGN(size, 0x1000), 0x10000, NvKind_Pitch,
+-                               convert_cache_flags(flags)));;
+-#endif
++    return 0;
+ }
+ 
+ int av_nvtegra_map_close(AVNVTegraMap *map) {
+-#ifndef __SWITCH__
+     return av_nvtegra_map_free(map);
+-#else
+-    nvMapClose(&map->map);
+-    return 0;
+-#endif
+ }
+ 
+ int av_nvtegra_map_map(AVNVTegraMap *map) {
+-#ifndef __SWITCH__
++    struct drm_tegra_gem_mmap args = { .handle = map->handle };
+     void *addr;
++    int err;
++
++    if (map->cpu_addr)
++        return 0;
+ 
+-    addr = mmap(NULL, map->size, PROT_READ | PROT_WRITE, MAP_SHARED, map->handle, 0);
++    err = drm_ioctl(DRM_IOCTL_TEGRA_GEM_MMAP, &args);
++    if (err < 0)
++        return err;
++
++    addr = mmap(NULL, map->size, PROT_READ | PROT_WRITE, MAP_SHARED, g_drm_fd, args.offset);
+     if (addr == MAP_FAILED)
+         return AVERROR(errno);
+ 
+     map->cpu_addr = addr;
+ 
+     return 0;
+-#else
+-    nvioctl_command_buffer_map params;
+-    int err;
+-
+-    params = (nvioctl_command_buffer_map){
+-        .handle = map->map.handle,
+-    };
+-
+-    err = nvioctlChannel_MapCommandBuffer(map->owner, &params, 1, false);
+-    if (R_FAILED(err))
+-        return AVERROR(err);
+-
+-    map->iova = params.iova;
+-
+-    return 0;
+-#endif
+ }
+ 
+ int av_nvtegra_map_unmap(AVNVTegraMap *map) {
+-    int err;
+-#ifndef __SWITCH__
+     if (!map->cpu_addr)
+         return 0;
+ 
+-    err = munmap(map->cpu_addr, map->size);
+-    if (err < 0)
++    if (map->bounce_va) {
++        memcpy((uint8_t *)map->bounce_va + map->bounce_offset,
++               (uint8_t *)map->cpu_addr  + map->bounce_offset, map->bounce_size);
++        map->bounce_va = NULL;
++    }
++
++    if (munmap(map->cpu_addr, map->size) < 0)
+         return AVERROR(errno);
+ 
+     map->cpu_addr = NULL;
+ 
+     return 0;
+-#else
+-    nvioctl_command_buffer_map params;
+-
+-    if (!map->iova)
+-        return 0;
+-
+-    params = (nvioctl_command_buffer_map){
+-        .handle = map->map.handle,
+-        .iova   = map->iova,
+-    };
+-
+-    err = nvioctlChannel_UnmapCommandBuffer(map->owner, &params, 1, false);
+-    if (R_FAILED(err))
+-        return AVERROR(err);
+-
+-    map->iova = 0;
+-
+-    return 0;
+-#endif
+ }
+ 
+ int av_nvtegra_map_cache_op(AVNVTegraMap *map, int op, void *addr, size_t len) {
+-#ifndef __SWITCH__
+-    struct nvmap_cache_op args;
+-
+-    args = (struct nvmap_cache_op){
+-        .addr   = (uintptr_t)addr,
+-        .len    = len,
+-        .handle = av_nvtegra_map_get_handle(map),
+-        .op     = op,
+-    };
+-
+-    return AVERROR(ioctl(get_nvmap_fd(), NVMAP_IOC_CACHE, &args));
+-#else
+-    if (!map->map.is_cpu_cacheable)
+-        return 0;
+-
+-    switch (op) {
+-        case NVMAP_CACHE_OP_WB:
+-            armDCacheClean(addr, len);
+-            break;
+-        default:
+-        case NVMAP_CACHE_OP_INV:
+-        case NVMAP_CACHE_OP_WB_INV:
+-            /* libnx internally performs a clean-invalidate, since invalidate is a privileged instruction */
+-            armDCacheFlush(addr, len);
+-            break;
+-    }
+-
++    __sync_synchronize();
+     return 0;
+-#endif
+ }
+ 
+ int av_nvtegra_map_realloc(AVNVTegraMap *map, uint32_t size, uint32_t align,
+                            int heap_mask, int flags)
+ {
+-    AVNVTegraChannel channel;
+     AVNVTegraMap tmp = {0};
+     int err;
+ 
+     if (av_nvtegra_map_get_size(map) >= size)
+         return 0;
+ 
+-    /* Dummy channel object to hold the owner fd */
+-    channel = (AVNVTegraChannel){
+-#ifdef __SWITCH__
+-        .channel.fd = map->owner,
+-#endif
+-    };
+-
+-    err = av_nvtegra_map_create(&tmp, &channel, size, align, heap_mask, flags);
++    err = av_nvtegra_map_create(&tmp, NULL, size, align, heap_mask, flags);
+     if (err < 0)
+         goto fail;
+ 
+-    memcpy(av_nvtegra_map_get_addr(&tmp), av_nvtegra_map_get_addr(map), av_nvtegra_map_get_size(map));
++    memcpy(tmp.cpu_addr, map->cpu_addr, map->size);
+ 
+     err = av_nvtegra_map_destroy(map);
+     if (err < 0)
+@@ -629,140 +470,47 @@ fail:
+ }
+ 
+ int av_nvtegra_cmdbuf_init(AVNVTegraCmdbuf *cmdbuf) {
+-    cmdbuf->num_cmdbufs      = 0;
+-#ifndef __SWITCH__
+-    cmdbuf->num_relocs       = 0;
+-    cmdbuf->num_waitchks     = 0;
+-#endif
+-    cmdbuf->num_syncpt_incrs = 0;
+-
+-#define NUM_INITIAL_CMDBUFS      3
+-#define NUM_INITIAL_RELOCS       15
+-#define NUM_INITIAL_SYNCPT_INCRS 3
+-
+-    cmdbuf->cmdbufs      = av_malloc_array(NUM_INITIAL_CMDBUFS, sizeof(*cmdbuf->cmdbufs));
+-#ifndef __SWITCH__
+-    cmdbuf->cmdbuf_exts  = av_malloc_array(NUM_INITIAL_CMDBUFS, sizeof(*cmdbuf->cmdbuf_exts));
+-    cmdbuf->class_ids    = av_malloc_array(NUM_INITIAL_CMDBUFS, sizeof(*cmdbuf->class_ids));
+-#endif
+-
+-#ifndef __SWITCH__
+-    if (!cmdbuf->cmdbufs || !cmdbuf->cmdbuf_exts || !cmdbuf->class_ids)
+-#else
+-    if (!cmdbuf->cmdbufs)
+-#endif
+-        return AVERROR(ENOMEM);
+-
+-#ifndef __SWITCH__
+-    cmdbuf->relocs       = av_malloc_array(NUM_INITIAL_RELOCS, sizeof(*cmdbuf->relocs));
+-    cmdbuf->reloc_types  = av_malloc_array(NUM_INITIAL_RELOCS, sizeof(*cmdbuf->reloc_types));
+-    cmdbuf->reloc_shifts = av_malloc_array(NUM_INITIAL_RELOCS, sizeof(*cmdbuf->reloc_shifts));
+-    if (!cmdbuf->relocs || !cmdbuf->reloc_types || !cmdbuf->reloc_shifts)
+-        return AVERROR(ENOMEM);
+-#endif
+-
+-    cmdbuf->syncpt_incrs = av_malloc_array(NUM_INITIAL_SYNCPT_INCRS, sizeof(*cmdbuf->syncpt_incrs));
+-#ifndef __SWITCH__
+-    cmdbuf->fences       = av_malloc_array(NUM_INITIAL_SYNCPT_INCRS, sizeof(*cmdbuf->fences));
+-#endif
+-
+-#ifndef __SWITCH__
+-    if (!cmdbuf->syncpt_incrs || !cmdbuf->fences)
+-#else
+-    if (!cmdbuf->syncpt_incrs)
+-#endif
+-        return AVERROR(ENOMEM);
+-
++    cmdbuf->num_cmdbufs = cmdbuf->num_relocs = cmdbuf->num_syncpt_incrs = 0;
++    cmdbuf->total_words = 0;
++    cmdbuf->cmdbufs     = NULL;
++    cmdbuf->relocs      = NULL;
+     return 0;
+ }
+ 
+ int av_nvtegra_cmdbuf_deinit(AVNVTegraCmdbuf *cmdbuf) {
+     av_freep(&cmdbuf->cmdbufs);
+-    av_freep(&cmdbuf->syncpt_incrs);
+-
+-#ifndef __SWITCH__
+-    av_freep(&cmdbuf->cmdbuf_exts), av_freep(&cmdbuf->class_ids);
+-    av_freep(&cmdbuf->relocs), av_freep(&cmdbuf->reloc_types), av_freep(&cmdbuf->reloc_shifts);
+-    av_freep(&cmdbuf->fences);
+-#endif
+-
++    av_freep(&cmdbuf->relocs);
+     return 0;
+ }
+ 
+ int av_nvtegra_cmdbuf_add_memory(AVNVTegraCmdbuf *cmdbuf, AVNVTegraMap *map, uint32_t offset, uint32_t size) {
+-    uint8_t *mem;
+-
+-    mem = av_nvtegra_map_get_addr(map);
+-
+     cmdbuf->map        = map;
+     cmdbuf->mem_offset = offset;
+     cmdbuf->mem_size   = size;
+-
+-    cmdbuf->cur_word = (uint32_t *)(mem + cmdbuf->mem_offset);
+-
++    cmdbuf->cur_word   = (uint32_t *)((uint8_t *)av_nvtegra_map_get_addr(map) + offset);
+     return 0;
+ }
+ 
+ int av_nvtegra_cmdbuf_clear(AVNVTegraCmdbuf *cmdbuf) {
+-    uint8_t *mem;
+-
+-    mem = av_nvtegra_map_get_addr(cmdbuf->map);
+-
+-    cmdbuf->num_cmdbufs = 0, cmdbuf->num_syncpt_incrs = 0;
+-#ifndef __SWITCH__
+-    cmdbuf->num_relocs = 0, cmdbuf->num_waitchks = 0;
+-#endif
+-
+-    cmdbuf->cur_word = (uint32_t *)(mem + cmdbuf->mem_offset);
++    cmdbuf->num_cmdbufs = cmdbuf->num_relocs = cmdbuf->num_syncpt_incrs = 0;
++    cmdbuf->total_words = 0;
++    cmdbuf->cur_word    = (uint32_t *)((uint8_t *)av_nvtegra_map_get_addr(cmdbuf->map) + cmdbuf->mem_offset);
+     return 0;
+ }
+ 
++/* The channel already fixes the class, and each gather starts in it */
+ int av_nvtegra_cmdbuf_begin(AVNVTegraCmdbuf *cmdbuf, uint32_t class_id) {
+-    uint8_t *mem;
+-    void *tmp1;
+-#ifndef __SWITCH__
+-    void *tmp2, *tmp3;
+-#endif
+-
+-    mem = av_nvtegra_map_get_addr(cmdbuf->map);
+-
+-    tmp1 = av_realloc_array(cmdbuf->cmdbufs,     cmdbuf->num_cmdbufs + 1, sizeof(*cmdbuf->cmdbufs));
+-#ifndef __SWITCH__
+-    tmp2 = av_realloc_array(cmdbuf->cmdbuf_exts, cmdbuf->num_cmdbufs + 1, sizeof(*cmdbuf->cmdbuf_exts));
+-    tmp3 = av_realloc_array(cmdbuf->class_ids,   cmdbuf->num_cmdbufs + 1, sizeof(*cmdbuf->class_ids));
+-#endif
+-
+-#ifndef __SWITCH__
+-    if (!tmp1 || !tmp2 || !tmp3)
+-#else
+-    if (!tmp1)
+-#endif
+-        return AVERROR(ENOMEM);
++    AVNVTegraGather *tmp;
+ 
+-    cmdbuf->cmdbufs = tmp1;
+-
+-#ifndef __SWITCH__
+-    cmdbuf->cmdbuf_exts = tmp2, cmdbuf->class_ids = tmp3;
+-#endif
+-
+-    cmdbuf->cmdbufs[cmdbuf->num_cmdbufs] = (struct nvhost_cmdbuf){
+-        .mem       = av_nvtegra_map_get_handle(cmdbuf->map),
+-        .offset    = (uint8_t *)cmdbuf->cur_word - mem,
+-    };
++    tmp = av_realloc_array(cmdbuf->cmdbufs, cmdbuf->num_cmdbufs + 1, sizeof(*tmp));
++    if (!tmp)
++        return AVERROR(ENOMEM);
+ 
+-#ifndef __SWITCH__
+-    cmdbuf->cmdbuf_exts[cmdbuf->num_cmdbufs] = (struct nvhost_cmdbuf_ext){
+-        .pre_fence = -1,
++    cmdbuf->cmdbufs = tmp;
++    tmp[cmdbuf->num_cmdbufs] = (AVNVTegraGather){
++        .offset = (uint8_t *)cmdbuf->cur_word - (uint8_t *)av_nvtegra_map_get_addr(cmdbuf->map),
+     };
+ 
+-    cmdbuf->class_ids[cmdbuf->num_cmdbufs] = class_id;
+-#endif
+-
+-#ifdef __SWITCH__
+-    if (cmdbuf->num_cmdbufs == 0)
+-        av_nvtegra_cmdbuf_push_word(cmdbuf, host1x_opcode_setclass(class_id, 0, 0));
+-#endif
+-
+     return 0;
+ }
+ 
+@@ -778,7 +526,8 @@ int av_nvtegra_cmdbuf_push_word(AVNVTegraCmdbuf *cmdbuf, uint32_t word) {
+         return AVERROR(ENOMEM);
+ 
+     *cmdbuf->cur_word++ = word;
+-    cmdbuf->cmdbufs[cmdbuf->num_cmdbufs].words += 1;
++    cmdbuf->cmdbufs[cmdbuf->num_cmdbufs].words++;
++    cmdbuf->total_words++;
+     return 0;
+ }
+ 
+@@ -800,55 +549,6 @@ int av_nvtegra_cmdbuf_push_value(AVNVTegraCmdbuf *cmdbuf, uint32_t offset, uint3
+     return 0;
+ }
+ 
+-int av_nvtegra_cmdbuf_push_reloc(AVNVTegraCmdbuf *cmdbuf, uint32_t offset, AVNVTegraMap *target, uint32_t target_offset,
+-                                 int reloc_type, int shift)
+-{
+-    int err;
+-#ifndef __SWITCH__
+-    uint8_t *mem;
+-    void *tmp1, *tmp2, *tmp3;
+-
+-    mem = av_nvtegra_map_get_addr(cmdbuf->map);
+-
+-    tmp1 = av_realloc_array(cmdbuf->relocs,       cmdbuf->num_relocs + 1, sizeof(*cmdbuf->relocs));
+-    tmp2 = av_realloc_array(cmdbuf->reloc_types,  cmdbuf->num_relocs + 1, sizeof(*cmdbuf->reloc_types));
+-    tmp3 = av_realloc_array(cmdbuf->reloc_shifts, cmdbuf->num_relocs + 1, sizeof(*cmdbuf->reloc_shifts));
+-    if (!tmp1 || !tmp2 || !tmp3)
+-        return AVERROR(ENOMEM);
+-
+-    cmdbuf->relocs = tmp1, cmdbuf->reloc_types = tmp2, cmdbuf->reloc_shifts = tmp3;
+-
+-    err = av_nvtegra_cmdbuf_push_value(cmdbuf, offset, 0xdeadbeef);
+-    if (err < 0)
+-        return err;
+-
+-    cmdbuf->relocs[cmdbuf->num_relocs]       = (struct nvhost_reloc){
+-        .cmdbuf_mem    = av_nvtegra_map_get_handle(cmdbuf->map),
+-        .cmdbuf_offset = (uint8_t *)cmdbuf->cur_word - mem - sizeof(uint32_t),
+-        .target        = av_nvtegra_map_get_handle(target),
+-        .target_offset = target_offset,
+-    };
+-
+-    cmdbuf->reloc_types[cmdbuf->num_relocs]  = (struct nvhost_reloc_type){
+-        .reloc_type    = reloc_type,
+-    };
+-
+-    cmdbuf->reloc_shifts[cmdbuf->num_relocs] = (struct nvhost_reloc_shift){
+-        .shift         = shift,
+-    };
+-
+-    cmdbuf->num_relocs++;
+-
+-    return 0;
+-#else
+-    err = av_nvtegra_cmdbuf_push_value(cmdbuf, offset, (target->iova + target_offset) >> shift);
+-    if (err < 0)
+-        return err;
+-
+-    return 0;
+-#endif
+-}
+-
+ int av_nvtegra_cmdbuf_push_syncpt_incr(AVNVTegraCmdbuf *cmdbuf, uint32_t syncpt) {
+     int err;
+ 
+@@ -865,91 +565,45 @@ int av_nvtegra_cmdbuf_push_syncpt_incr(AVNVTegraCmdbuf *cmdbuf, uint32_t syncpt)
+     return 0;
+ }
+ 
+-int av_nvtegra_cmdbuf_push_wait(AVNVTegraCmdbuf *cmdbuf, uint32_t syncpt, uint32_t fence) {
+-    int err;
+ 
+-    err = av_nvtegra_cmdbuf_push_word(cmdbuf, host1x_opcode_setclass(HOST1X_CLASS_HOST1X, 0, 0));
+-    if (err < 0)
+-        return err;
++int av_nvtegra_cmdbuf_push_reloc(AVNVTegraCmdbuf *cmdbuf, uint32_t offset, AVNVTegraMap *target, uint32_t target_offset,
++                                 int reloc_type, int shift)
++{
++    AVNVTegraReloc *tmp;
++    int err;
+ 
+-    err = av_nvtegra_cmdbuf_push_word(cmdbuf, host1x_opcode_mask(NV_CLASS_HOST_LOAD_SYNCPT_PAYLOAD>>2,
+-                                      (1<<(NV_CLASS_HOST_LOAD_SYNCPT_PAYLOAD - NV_CLASS_HOST_LOAD_SYNCPT_PAYLOAD)) |
+-                                      (1<<(NV_CLASS_HOST_WAIT_SYNCPT         - NV_CLASS_HOST_LOAD_SYNCPT_PAYLOAD))));
+-    if (err < 0)
+-        return err;
++    tmp = av_realloc_array(cmdbuf->relocs, cmdbuf->num_relocs + 1, sizeof(*tmp));
++    if (!tmp)
++        return AVERROR(ENOMEM);
++    cmdbuf->relocs = tmp;
+ 
+-    err = av_nvtegra_cmdbuf_push_word(cmdbuf, fence);
++    /* The kernel overwrites the placeholder with the device address */
++    err = av_nvtegra_cmdbuf_push_value(cmdbuf, offset, 0xdeadbeef);
+     if (err < 0)
+         return err;
+ 
+-    err = av_nvtegra_cmdbuf_push_word(cmdbuf, syncpt);
+-    if (err < 0)
+-        return err;
++    tmp[cmdbuf->num_relocs++] = (AVNVTegraReloc){
++        .target        = target,
++        .target_offset = target_offset,
++        .gather_word   = cmdbuf->total_words - 1,
++        .shift         = shift,
++    };
+ 
+     return 0;
+ }
+ 
++/* Waits are a submission command in TegraDRM and no decoder path needs them */
++int av_nvtegra_cmdbuf_push_wait(AVNVTegraCmdbuf *cmdbuf, uint32_t syncpt, uint32_t fence) {
++    return AVERROR(ENOSYS);
++}
++
+ int av_nvtegra_cmdbuf_add_syncpt_incr(AVNVTegraCmdbuf *cmdbuf, uint32_t syncpt, uint32_t fence)
+ {
+-    void *tmp1;
+-#ifndef __SWITCH__
+-    void *tmp2;
+-#endif
+-
+-    tmp1 = av_realloc_array(cmdbuf->syncpt_incrs, cmdbuf->num_syncpt_incrs + 1, sizeof(*cmdbuf->syncpt_incrs));
+-#ifndef __SWITCH__
+-    tmp2 = av_realloc_array(cmdbuf->fences,       cmdbuf->num_syncpt_incrs + 1, sizeof(*cmdbuf->fences));
+-#endif
+-
+-#ifndef __SWITCH__
+-    if (!tmp1 || !tmp2)
+-#else
+-    if (!tmp1)
+-#endif
+-        return AVERROR(ENOMEM);
+-
+-    cmdbuf->syncpt_incrs = tmp1;
+-#ifndef __SWITCH__
+-    cmdbuf->fences       = tmp2;
+-#endif
+-
+-    cmdbuf->syncpt_incrs[cmdbuf->num_syncpt_incrs] = (struct nvhost_syncpt_incr){
+-        .syncpt_id    = syncpt,
+-        .syncpt_incrs = 1,
+-    };
+-
+-#ifndef __SWITCH__
+-    cmdbuf->fences[cmdbuf->num_syncpt_incrs]       = fence;
+-#endif
+-
+     cmdbuf->num_syncpt_incrs++;
+-
+     return av_nvtegra_cmdbuf_push_syncpt_incr(cmdbuf, syncpt);
+ }
+ 
+ int av_nvtegra_cmdbuf_add_waitchk(AVNVTegraCmdbuf *cmdbuf, uint32_t syncpt, uint32_t fence) {
+-#ifndef __SWITCH__
+-    uint8_t *mem;
+-    void *tmp;
+-
+-    mem = av_nvtegra_map_get_addr(cmdbuf->map);
+-
+-    tmp = av_realloc_array(cmdbuf->waitchks, cmdbuf->num_waitchks + 1, sizeof(*cmdbuf->waitchks));
+-    if (!tmp)
+-        return AVERROR(ENOMEM);
+-
+-    cmdbuf->waitchks = tmp;
+-
+-    cmdbuf->waitchks[cmdbuf->num_waitchks] = (struct nvhost_waitchk){
+-        .mem       = av_nvtegra_map_get_handle(cmdbuf->map),
+-        .offset    = (uint8_t *)cmdbuf->cur_word - mem - sizeof(uint32_t),
+-        .syncpt_id = syncpt,
+-        .thresh    = fence,
+-    };
+-
+-    cmdbuf->num_waitchks++;
+-#endif
+-
+     return av_nvtegra_cmdbuf_push_wait(cmdbuf, syncpt, fence);
+ }
+ 
+diff --git a/libavutil/nvtegra.h b/libavutil/nvtegra.h
+index 3b63335..6849a2a 100644
+--- a/libavutil/nvtegra.h
++++ b/libavutil/nvtegra.h
+@@ -29,35 +29,41 @@
+ #include "nvhost_ioctl.h"
+ #include "nvmap_ioctl.h"
+ 
++/* One channel context per engine: NVDEC, NVJPG, VIC */
++#define AV_NVTEGRA_MAX_CONTEXTS 3
++
+ typedef struct AVNVTegraChannel {
+-#ifndef __SWITCH__
+-    int fd;
++    uint32_t context;       /* TegraDRM channel context, 0 if not open */
+     int module_id;
+-#else
+-    NvChannel channel;
+-#endif
+-
+     uint32_t syncpt;
+-
+-#ifdef __SWITCH__
+-    MmuRequest mmu_request;
+-#endif
+-    uint32_t clock;
++    uint32_t clock;         /* Requested rate only, the kernel cannot be told */
+ } AVNVTegraChannel;
+ 
+ typedef struct AVNVTegraMap {
+-#ifndef __SWITCH__
+-    uint32_t handle;
++    uint32_t handle;        /* GEM handle */
+     uint32_t size;
+     void *cpu_addr;
+-#else
+-    NvMap map;
+-    uint32_t iova;
+-    uint32_t owner;
+-#endif
+     bool is_linear;
++
++    /* Per channel device mappings, created on first submission */
++    struct {
++        uint32_t context, mapping;
++    } maps[AV_NVTEGRA_MAX_CONTEXTS];
++
++    /* Set for stand-ins of caller memory, copied back on close */
++    void *bounce_va;
++    uint32_t bounce_offset, bounce_size;
+ } AVNVTegraMap;
+ 
++typedef struct AVNVTegraGather {
++    uint32_t offset, words;
++} AVNVTegraGather;
++
++typedef struct AVNVTegraReloc {
++    AVNVTegraMap *target;
++    uint32_t target_offset, gather_word, shift;
++} AVNVTegraReloc;
++
+ typedef struct AVNVTegraCmdbuf {
+     AVNVTegraMap *map;
+ 
+@@ -65,30 +71,14 @@ typedef struct AVNVTegraCmdbuf {
+ 
+     uint32_t *cur_word;
+ 
+-    struct nvhost_cmdbuf       *cmdbufs;
+-#ifndef __SWITCH__
+-    struct nvhost_cmdbuf_ext   *cmdbuf_exts;
+-    uint32_t                   *class_ids;
+-#endif
++    AVNVTegraGather *cmdbufs;
+     uint32_t num_cmdbufs;
+ 
+-#ifndef __SWITCH__
+-    struct nvhost_reloc        *relocs;
+-    struct nvhost_reloc_type   *reloc_types;
+-    struct nvhost_reloc_shift  *reloc_shifts;
++    AVNVTegraReloc *relocs;
+     uint32_t num_relocs;
+-#endif
+ 
+-    struct nvhost_syncpt_incr  *syncpt_incrs;
+-#ifndef __SWITCH__
+-    uint32_t                   *fences;
+-#endif
++    uint32_t total_words;
+     uint32_t num_syncpt_incrs;
+-
+-#ifndef __SWITCH__
+-    struct nvhost_waitchk      *waitchks;
+-    uint32_t num_waitchks;
+-#endif
+ } AVNVTegraCmdbuf;
+ 
+ typedef struct AVNVTegraJobPool {
+@@ -150,7 +140,7 @@ int av_nvtegra_map_allocate(AVNVTegraMap *map, AVNVTegraChannel *owner, uint32_t
+                             uint32_t align, int heap_mask, int flags);
+ int av_nvtegra_map_free(AVNVTegraMap *map);
+ int av_nvtegra_map_from_va(AVNVTegraMap *map, AVNVTegraChannel *owner, void *mem,
+-                           uint32_t size, uint32_t align, uint32_t flags);
++                           uint32_t size, uint32_t data_offset, uint32_t align, uint32_t flags);
+ int av_nvtegra_map_close(AVNVTegraMap *map);
+ int av_nvtegra_map_map(AVNVTegraMap *map);
+ int av_nvtegra_map_unmap(AVNVTegraMap *map);
+@@ -206,27 +196,15 @@ int av_nvtegra_job_submit(AVNVTegraJobPool *pool, AVNVTegraJob *job);
+ int av_nvtegra_job_wait(AVNVTegraJobPool *pool, AVNVTegraJob *job, int timeout);
+ 
+ static inline uint32_t av_nvtegra_map_get_handle(AVNVTegraMap *map) {
+-#ifndef __SWITCH__
+     return map->handle;
+-#else
+-    return map->map.handle;
+-#endif
+ }
+ 
+ static inline void *av_nvtegra_map_get_addr(AVNVTegraMap *map) {
+-#ifndef __SWITCH__
+     return map->cpu_addr;
+-#else
+-    return map->map.cpu_addr;
+-#endif
+ }
+ 
+ static inline uint32_t av_nvtegra_map_get_size(AVNVTegraMap *map) {
+-#ifndef __SWITCH__
+     return map->size;
+-#else
+-    return map->map.size;
+-#endif
+ }
+ 
+ /* Addresses are shifted by 8 bits in the command buffer, requiring an alignment to 256 */
+-- 
+2.43.0
+

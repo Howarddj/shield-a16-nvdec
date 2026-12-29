@@ -10,3 +10,6 @@ Apply in order to `LineageOS/android_kernel_nvidia_kernel`, branch `lineage-23.2
     git am patches/*.patch
 
 Status: applied cleanly on top of 23386fc; `pmc.o` and `tegra210-p2371-2180.dtb` compiled. Not run on hardware.
+
+## FFmpeg decoder port
+See [ffmpeg-tegradrm/](ffmpeg-tegradrm/).
