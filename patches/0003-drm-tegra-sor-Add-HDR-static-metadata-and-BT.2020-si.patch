@@ -1,0 +1,193 @@
+From 4f8b8def3385de8bacc28288fa2211bf498b6ebc Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 19:59:00 +0000
+Subject: [PATCH] drm/tegra: sor: Add HDR static metadata and BT.2020
+ signalling on Tegra210
+
+Attach HDR_OUTPUT_METADATA and Colorspace to the HDMI connector and send the
+Dynamic Range and Mastering infoframe through the generic infoframe slot.
+Register offsets and usage follow NVIDIA's downstream hdmi2.0 driver.
+
+This is signalling only; the display controller still scans out 8-bit.
+Compile-tested only.
+---
+ drivers/gpu/drm/tegra/sor.c | 84 +++++++++++++++++++++++++++++++++++++
+ drivers/gpu/drm/tegra/sor.h |  3 ++
+ 2 files changed, 87 insertions(+)
+
+diff --git a/drivers/gpu/drm/tegra/sor.c b/drivers/gpu/drm/tegra/sor.c
+index ebe63a09d..3ae73756e 100644
+--- a/drivers/gpu/drm/tegra/sor.c
++++ b/drivers/gpu/drm/tegra/sor.c
+@@ -18,6 +18,7 @@
+ 
+ #include <drm/display/drm_dp_helper.h>
+ #include <drm/display/drm_scdc_helper.h>
++#include <drm/display/drm_hdmi_helper.h>
+ #include <drm/drm_atomic_helper.h>
+ #include <drm/drm_debugfs.h>
+ #include <drm/drm_edid.h>
+@@ -376,6 +377,8 @@ struct tegra_sor_soc {
+ 	bool supports_lvds;
+ 	bool supports_hdmi;
+ 	bool supports_dp;
++	/* HDMI generic infoframe slot wired up for HDR static metadata */
++	bool supports_hdr;
+ 	bool supports_audio;
+ 	bool supports_hdcp;
+ 
+@@ -1794,7 +1797,33 @@ tegra_sor_connector_mode_valid(struct drm_connector *connector,
+ 	return MODE_OK;
+ }
+ 
++static int tegra_sor_connector_atomic_check(struct drm_connector *connector,
++					    struct drm_atomic_state *state)
++{
++	struct drm_connector_state *old, *new;
++	struct drm_crtc_state *crtc;
++
++	old = drm_atomic_get_old_connector_state(state, connector);
++	new = drm_atomic_get_new_connector_state(state, connector);
++
++	if (!new->crtc)
++		return 0;
++
++	/* infoframes are only programmed on enable, so force a modeset */
++	if (old->colorspace != new->colorspace ||
++	    !drm_connector_atomic_hdr_metadata_equal(old, new)) {
++		crtc = drm_atomic_get_crtc_state(state, new->crtc);
++		if (IS_ERR(crtc))
++			return PTR_ERR(crtc);
++
++		crtc->mode_changed = true;
++	}
++
++	return 0;
++}
++
+ static const struct drm_connector_helper_funcs tegra_sor_connector_helper_funcs = {
++	.atomic_check = tegra_sor_connector_atomic_check,
+ 	.get_modes = tegra_sor_connector_get_modes,
+ 	.mode_valid = tegra_sor_connector_mode_valid,
+ };
+@@ -1880,6 +1909,10 @@ static void tegra_sor_hdmi_write_infopack(struct tegra_sor *sor,
+ 		offset = SOR_HDMI_VSI_INFOFRAME_HEADER;
+ 		break;
+ 
++	case HDMI_INFOFRAME_TYPE_DRM:
++		offset = SOR_HDMI_GENERIC_HEADER;
++		break;
++
+ 	default:
+ 		dev_err(sor->dev, "unsupported infoframe type: %02x\n",
+ 			ptr[0]);
+@@ -1933,6 +1966,8 @@ tegra_sor_hdmi_setup_avi_infoframe(struct tegra_sor *sor,
+ 		return err;
+ 	}
+ 
++	drm_hdmi_avi_infoframe_colorimetry(&frame, sor->output.connector.state);
++
+ 	err = hdmi_avi_infoframe_pack(&frame, buffer, sizeof(buffer));
+ 	if (err < 0) {
+ 		dev_err(sor->dev, "failed to pack AVI infoframe: %d\n", err);
+@@ -1950,6 +1985,40 @@ tegra_sor_hdmi_setup_avi_infoframe(struct tegra_sor *sor,
+ 	return 0;
+ }
+ 
++static void tegra_sor_hdmi_setup_hdr_infoframe(struct tegra_sor *sor)
++{
++	u8 buffer[HDMI_INFOFRAME_SIZE(DRM)];
++	struct hdmi_drm_infoframe frame;
++	int err;
++
++	if (!sor->soc->supports_hdr)
++		return;
++
++	tegra_sor_writel(sor, 0, SOR_HDMI_GENERIC_CTRL);
++
++	/* no metadata set by userspace means SDR: leave the packet off */
++	if (!sor->output.connector.state->hdr_output_metadata)
++		return;
++
++	err = drm_hdmi_infoframe_set_hdr_metadata(&frame,
++						  sor->output.connector.state);
++	if (err < 0) {
++		dev_err(sor->dev, "failed to setup HDR infoframe: %d\n", err);
++		return;
++	}
++
++	/* the checksum is computed here, not by the hardware */
++	err = hdmi_drm_infoframe_pack(&frame, buffer, sizeof(buffer));
++	if (err < 0) {
++		dev_err(sor->dev, "failed to pack HDR infoframe: %d\n", err);
++		return;
++	}
++
++	tegra_sor_hdmi_write_infopack(sor, buffer, err);
++
++	tegra_sor_writel(sor, INFOFRAME_CTRL_ENABLE, SOR_HDMI_GENERIC_CTRL);
++}
++
+ static void tegra_sor_write_eld(struct tegra_sor *sor)
+ {
+ 	size_t length = drm_eld_size(sor->output.connector.eld), i;
+@@ -2210,6 +2279,9 @@ static void tegra_sor_hdmi_disable(struct drm_encoder *encoder)
+ 	u32 value;
+ 	int err;
+ 
++	if (sor->soc->supports_hdr)
++		tegra_sor_writel(sor, 0, SOR_HDMI_GENERIC_CTRL);
++
+ 	tegra_sor_audio_unprepare(sor);
+ 	tegra_sor_hdmi_scdc_stop(sor);
+ 
+@@ -2468,6 +2540,8 @@ static void tegra_sor_hdmi_enable(struct drm_encoder *encoder)
+ 	if (err < 0)
+ 		dev_err(sor->dev, "failed to setup AVI infoframe: %d\n", err);
+ 
++	tegra_sor_hdmi_setup_hdr_infoframe(sor);
++
+ 	/* XXX HDMI audio support not implemented yet */
+ 	tegra_sor_hdmi_disable_audio_infoframe(sor);
+ 
+@@ -3103,6 +3177,15 @@ static int tegra_sor_init(struct host1x_client *client)
+ 				    sor->output.ddc);
+ 	drm_connector_helper_add(&sor->output.connector,
+ 				 &tegra_sor_connector_helper_funcs);
++
++	if (sor->ops == &tegra_sor_hdmi_ops && sor->soc->supports_hdr) {
++		drm_connector_attach_hdr_output_metadata_property(&sor->output.connector);
++
++		if (!drm_mode_create_hdmi_colorspace_property(&sor->output.connector,
++				BIT(DRM_MODE_COLORIMETRY_BT2020_RGB) |
++				BIT(DRM_MODE_COLORIMETRY_BT2020_YCC)))
++			drm_connector_attach_colorspace_property(&sor->output.connector);
++	}
+ 	sor->output.connector.dpms = DRM_MODE_DPMS_OFF;
+ 
+ 	drm_simple_encoder_init(drm, &sor->output.encoder, encoder);
+@@ -3516,6 +3599,7 @@ static const struct tegra_sor_soc tegra210_sor1 = {
+ 	.supports_lvds = false,
+ 	.supports_hdmi = true,
+ 	.supports_dp = true,
++	.supports_hdr = true,
+ 	.supports_audio = true,
+ 	.supports_hdcp = true,
+ 
+diff --git a/drivers/gpu/drm/tegra/sor.h b/drivers/gpu/drm/tegra/sor.h
+index 00e09d5dc..7a196a067 100644
+--- a/drivers/gpu/drm/tegra/sor.h
++++ b/drivers/gpu/drm/tegra/sor.h
+@@ -364,6 +364,9 @@
+ #define  INFOFRAME_HEADER_VERSION(x) (((x) & 0xff) << 8)
+ #define  INFOFRAME_HEADER_TYPE(x) (((x) & 0xff) << 0)
+ 
++#define SOR_HDMI_GENERIC_CTRL 0xa6
++#define SOR_HDMI_GENERIC_HEADER 0xa8
++
+ #define SOR_HDMI_ACR_CTRL 0xb1
+ 
+ #define SOR_HDMI_ACR_0320_SUBPACK_LOW 0xb2
+-- 
+2.43.0
+
